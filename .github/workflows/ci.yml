@@ -203,6 +203,8 @@ jobs:
         mkdir -p squashfs-root
         cp -a build/install/usr $GITHUB_WORKSPACE/squashfs-root/
         cp Data/project-plus-dolphin.svg ./squashfs-root/project-plus-dolphin.svg
+        # appimagetool builds .DirIcon from a top-level PNG named after Icon= in the .desktop file.
+        cp Data/project-plus-dolphin.png ./squashfs-root/project-plus-dolphin.png
         cp Data/project-plus-dolphin.desktop ./squashfs-root/project-plus-dolphin.desktop
         curl -sSfL https://github.com/AppImage/AppImageKit/releases/download/continuous/runtime-x86_64 -o ./squashfs-root/runtime
         curl -sSfL "https://github.com/RPCS3/AppImageKit-checkrt/releases/download/continuous2/AppRun-patched-x86_64" -o ./squashfs-root/AppRun-patched
