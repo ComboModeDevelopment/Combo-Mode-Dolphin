@@ -2,6 +2,8 @@ name: Combo Mode Dolphin Builder
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
@@ -10,6 +12,9 @@ jobs:
   build_windows_x86_64:
     name: Windows Build
     runs-on: windows-latest
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 2G
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v4
@@ -29,10 +34,49 @@ jobs:
           $version = [regex]::Replace($describe, '(-0)?-[^-]+((-dirty)?)$', '$2')
         }
         "DOLPHINVER=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    # sccache needs the Ninja generator (Visual Studio projects ignore compiler launchers), so put
+    # MSVC on PATH directly instead of letting the VS generator find it.
+    - name: Set up MSVC
+      uses: ilammy/msvc-dev-cmd@v1.13.0
+      with:
+        arch: x64
+    - name: Cache compiler outputs
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.SCCACHE_DIR }}
+        key: Windows-sccache-v1-${{ runner.arch }}-${{ github.sha }}
+        restore-keys: Windows-sccache-v1-${{ runner.arch }}-
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: v0.16.0
+    # Embedded (/Z7) debug info and no PCH are required for sccache to cache MSVC objects.
     - name: Configure CMake
-      run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=CMake/DolphinToolchain.cmake" -DARCH=x86_64 -DENABLE_AUTOUPDATE=OFF "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE:PATH=${{ github.workspace }}/Binary/x64"
+      run: >-
+        cmake -S . -B build -G Ninja
+        "-DCMAKE_TOOLCHAIN_FILE=CMake/DolphinToolchain.cmake"
+        -DARCH=x86_64
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_C_COMPILER=cl
+        -DCMAKE_CXX_COMPILER=cl
+        -DCMAKE_C_COMPILER_LAUNCHER=sccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+        -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+        -DENABLE_AUTOUPDATE=OFF
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+        "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE:PATH=${{ github.workspace }}/Binary/x64"
     - name: Build
       run: cmake --build build --config Release --parallel
+    - name: Compiler cache stats
+      run: sccache --show-stats
+    - name: Verify Build Artifact
+      shell: pwsh
+      run: |
+        foreach ($path in @('Binary/x64/Dolphin.exe', 'Binary/x64/Qt6Core.dll', 'Binary/x64/Sys')) {
+          if (!(Test-Path $path)) { throw "Missing build artifact: $path" }
+        }
     - name: Add portable.txt
       run: Copy-Item portable.txt Binary/x64/
     # No User folder here, so Dolphin updates cannot overwrite launchers, saves, or settings.
@@ -58,6 +102,8 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       yaqti: 6.7.3
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
     steps:
     - name: Checkout Upstream Repo
       uses: actions/checkout@v4
@@ -86,21 +132,14 @@ jobs:
           clean: false
           path: ci
 
-    # Runs the Dolphin action
-    - name: Get Date
-      id: get-date
-      run: |
-        echo "date=$(/bin/date -u "+%Y%m%d")" >> $GITHUB_OUTPUT
-      shell: bash
-    - name: cache
+    # Save a fresh cache every run (keyed by commit) and restore the newest one. The old per-day key
+    # only saved the first build of each day, and the 200M limit was smaller than one Dolphin build.
+    - name: Cache compiler outputs
       uses: actions/cache@v4
       with:
-        path: ~/.ccache
-        key: build-ccache-${{ steps.get-date.outputs.date }}
-        restore-keys: |
-          build-ccache-
-      env:
-        CCACHE_MAXSIZE: 200M
+        path: ${{ env.CCACHE_DIR }}
+        key: Linux-ccache-v1-${{ github.sha }}
+        restore-keys: Linux-ccache-v1-
     - name: Install Qt
       run: |
         curl -sLO https://files.pythonhosted.org/packages/47/42/351389ca36c7adfc5f4e92d086cdb2bdbde13f1b89ee882f4a1cab2183ac/yaqti-2021.7.29-py3-none-any.whl
@@ -127,11 +166,13 @@ jobs:
     - name: Build Dolphin
       run: |
         export Qt_DIR="${{github.workspace}}/qt/${{ env.yaqti }}/gcc_64/lib/cmake/Qt6"
-        mkdir -p "$HOME/.ccache"
+        mkdir -p "$CCACHE_DIR"
+        ccache --zero-stats
         mkdir build
         cd build
         cmake .. -GNinja -DCMAKE_C_COMPILER=/usr/lib/ccache/gcc-13 -DCMAKE_CXX_COMPILER=/usr/lib/ccache/g++-13 -DCMAKE_PREFIX_PATH="${{github.workspace}}/qt/${{ env.yaqti }}/gcc_64/" -Ddatadir:PATH="share/project-plus-dolphin" -DBIN_INSTALL_DIR="install/usr/bin" -DCMAKE_INSTALL_PREFIX="install/usr" -DINC_INSTALL_DIR="install/usr/include" -DLIB_INSTALL_DIR="install/usr/lib" -DPKGCONFIG_INSTALL_DIR="install/usr/lib/pkgconfig" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DENABLE_NOGUI=OFF
         ninja
+        ccache --show-stats
     - name: Install Dolphin
       run: |
         cd build
