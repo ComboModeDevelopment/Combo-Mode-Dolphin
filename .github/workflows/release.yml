@@ -1,0 +1,108 @@
+name: Draft Release
+
+# Creates (or refreshes) a draft GitHub release from the artifacts of a Combo Mode Dolphin Builder
+# run that was triggered by pushing a v* tag. Runs automatically after each successful tag build,
+# or manually from the Actions tab with the ID of an existing run. Publishing stays manual.
+#
+# Only tag-triggered runs are accepted: their binaries report exactly the tag name as their version,
+# which the updater compares against the latest release's tag. A master build of the same commit
+# reports vX.Y.Z-N-g<hash> and would prompt users to update forever.
+
+on:
+  workflow_run:
+    workflows: ["Combo Mode Dolphin Builder"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ID of a successful Combo Mode Dolphin Builder run triggered by a v* tag push"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  draft_release:
+    name: Draft Release
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+    - name: Resolve Tag From Run
+      id: run
+      run: |
+        gh run view "$RUN_ID" --json workflowName,event,conclusion,headBranch > run.json
+        workflow=$(jq -r .workflowName run.json)
+        event=$(jq -r .event run.json)
+        conclusion=$(jq -r .conclusion run.json)
+        tag=$(jq -r .headBranch run.json)
+        echo "Run $RUN_ID: workflow=$workflow event=$event conclusion=$conclusion ref=$tag"
+        if [ "$workflow" != "Combo Mode Dolphin Builder" ]; then
+          echo "::error::Run $RUN_ID is not a Combo Mode Dolphin Builder run."; exit 1
+        fi
+        if [ "$conclusion" != "success" ]; then
+          echo "::error::Run $RUN_ID did not succeed ($conclusion)."; exit 1
+        fi
+        # For a tag push the run's head branch is the tag name; a branch run has no matching tag.
+        if [ "$event" != "push" ] || [[ "$tag" != v* ]] || \
+            ! gh api "repos/$GH_REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+          echo "::error::Run $RUN_ID was not triggered by a tag push (ref: $tag). Use the run from pushing the v* tag."; exit 1
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+    - name: Download Artifacts
+      uses: actions/download-artifact@v4
+      with:
+        run-id: ${{ env.RUN_ID }}
+        github-token: ${{ github.token }}
+        pattern: Combo-Mode-Dolphin-*
+        path: artifacts
+
+    - name: Zip Release Assets
+      id: assets
+      run: |
+        mkdir -p release
+        # Windows Full first: the updater installs the first asset whose name contains "Windows",
+        # and the Update build alone is not a working install, so it is not attached.
+        for name in Combo-Mode-Dolphin-Windows-Full Combo-Mode-Dolphin-AppImage; do
+          dir=$(find artifacts -maxdepth 1 -type d -name "${name}-*" | head -n 1)
+          if [ -z "$dir" ] || [ -z "$(ls -A "$dir")" ]; then
+            echo "::warning::No files for $name; skipping it."
+            continue
+          fi
+          (cd "$dir" && zip -qr "$GITHUB_WORKSPACE/release/$(basename "$dir").zip" .)
+        done
+        if [ -z "$(ls -A release)" ]; then
+          echo "::error::No release assets were produced."; exit 1
+        fi
+        ls -l release
+        # Keep the Windows zip first in upload order.
+        files=$(ls release/*Windows* 2>/dev/null; ls release/* | grep -v Windows || true)
+        echo "files<<EOF" >> "$GITHUB_OUTPUT"
+        echo "$files" >> "$GITHUB_OUTPUT"
+        echo "EOF" >> "$GITHUB_OUTPUT"
+
+    - name: Create Or Update Draft Release
+      env:
+        TAG: ${{ steps.run.outputs.tag }}
+        FILES: ${{ steps.assets.outputs.files }}
+      run: |
+        mapfile -t files <<< "$FILES"
+        if gh release view "$TAG" --json isDraft --jq .isDraft > is_draft 2>/dev/null; then
+          if [ "$(cat is_draft)" != "true" ]; then
+            echo "::error::Release $TAG is already published; not touching it."; exit 1
+          fi
+          echo "Draft release $TAG exists; replacing its assets."
+          gh release upload "$TAG" "${files[@]}" --clobber
+        else
+          gh release create "$TAG" "${files[@]}" --draft --verify-tag --title "$TAG" --generate-notes
+        fi
+        echo "Draft release: $(gh release view "$TAG" --json url --jq .url)"
